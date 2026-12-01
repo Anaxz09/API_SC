@@ -1,11 +1,14 @@
 from functools import wraps
+from sys import exception
+
 from flask import Flask, jsonify, request, flash
-from sqlalchemy import select
+from sqlalchemy import select, func, or_, and_
 from sqlalchemy.exc import SQLAlchemyError
 
 from models import SessionLocalExemplo, Usuario, Denuncia_anonima, Animal, Ong, Login, \
-    Login_ong
+    Login_ong, Voluntario
 from flask_jwt_extended import create_access_token, get_jwt_identity, jwt_required, JWTManager
+from datetime import datetime, timedelta
 
 from models import Usuario
 
@@ -128,7 +131,8 @@ def cadastrar_usuario():
     finally:
         db.close()
 
-@app.route("/login_do_usuario", methods=["POST"])
+
+@app.route("/login_usuario", methods=["POST"])
 def login_usuarios():
     """
         **API para Autenticação de Usuario**
@@ -175,17 +179,34 @@ def login_usuarios():
         usuario_existente = db.execute(sql_user).scalar_one_or_none()
 
         if usuario_existente and usuario_existente.check_password(senha):
-            return jsonify({"msg": "Usuario logado com sucesso"}), 200
+            access_token = create_access_token(
+
+                identity=str(usuario_existente.id),
+                additional_claims={
+                    "id": usuario_existente.id,
+                    "papel": "usuario",
+                    "nome": usuario_existente.nome,
+                    "email": usuario_existente.email,
+                    "criado_em": str(datetime.now())
+                },
+                expires_delta=timedelta(minutes=30)
+            )
+            dados = {
+                "access_token": access_token
+            }
+
+
+            return jsonify(dados), 200
 
         dados = {
-            "msg": "Credenciais"
+            "msg": "Credenciais invalidas",
         }
+
         return jsonify(dados), 401
     except Exception as e:
         return jsonify({"msg": str(e)}), 400
     finally:
         db.close()
-
 
 
 @app.route("/post_ong", methods=["POST"])
@@ -236,8 +257,10 @@ def cadastrar_ong():
 
     dados = request.get_json()
     nome = dados.get("nome")
+    nome_fantasia = dados.get("nome_fantasia") if dados.get("nome_fantasia") else dados.get("nome")
     cnpj = dados.get("cnpj")
     estado = dados.get("estado")
+    cidade = dados.get("cidade")
     senha = dados.get("senha")
 
     db = SessionLocalExemplo()
@@ -252,7 +275,7 @@ def cadastrar_ong():
     if result_ong:
         return jsonify({"msg": "ONG já cadastrada"}), 409
     try:
-        ong = Ong(nome=nome, cnpj=cnpj, estado=estado)
+        ong = Ong(nome=nome, nome_fantasia=nome_fantasia, cnpj=cnpj, estado=estado, cidade=cidade)
         ong.set_password(senha)
         db.add(ong)
         db.commit()
@@ -263,6 +286,7 @@ def cadastrar_ong():
         return jsonify({"msg:" f"Erro ao registrar ONG: {str(e)}"}), 500
     finally:
         db.close()
+
 
 @app.route("/login_da_ong", methods=["POST"])
 def login_ong():
@@ -311,10 +335,24 @@ def login_ong():
         ong_existente = db.execute(sql_user).scalar_one_or_none()
 
         if ong_existente and ong_existente.check_password(senha):
-            return jsonify({
-                "ong": ong_existente.serialize(),
-                "msg": "ONG logada com sucesso"
-            }), 200
+            access_token = create_access_token(
+
+                identity=str(ong_existente.id),
+                additional_claims={
+                    "id": ong_existente.id,
+                    "papel": "ong",
+                    "nome": ong_existente.nome,
+                    "nome_fantasia": ong_existente.nome_fantasia,
+                    "criado_em": str(datetime.now())
+                },
+                expires_delta=timedelta(minutes=30)
+            )
+            dados = {
+                "access_token": access_token
+            }
+
+
+            return jsonify(dados), 200
 
         dados = {
             "msg": "Credênciais"
@@ -325,6 +363,58 @@ def login_ong():
     finally:
         db.close()
 
+
+@app.route("/ongs", methods=["GET"])
+def listar_ong():
+    """
+           **API para adoção de animais**
+
+           ### Endpoint:
+           GET/ animal
+
+           ### Parãmetros de Entrada (JSON):
+           ```json
+           {
+               "cnpj": "VARCHAR (obrigatório) -  CNPJ da ONG",
+               "senha": "VARCHAR (obrigatório) - Senha De acesso da ONG"
+           }
+           ```
+
+           ### Respostas (JSON):
+           * **200 OK:** ONG autenticado com sucesso.
+               ```json
+               {
+                   "msg": "ONG logado com sucesso"
+               }
+               ```
+           * **401 Unauthorized:** credênciais inválidas ou incorretas.
+           ```json
+           {
+               "msg": "Credênciais"
+           }
+           ```
+           * **404 Bad Request:** Falha operacional ao processar a solicitação.
+           ```json
+           {
+               "msg": "[Descricao do Erro]"
+           }
+           ```
+       """
+    db = SessionLocalExemplo()
+    try:
+        sql_ong = select(Ong)
+        result_ong = db.execute(sql_ong).scalars().all()
+        list_ong = []
+        for animal in result_ong:
+            list_ong.append(animal.serialize())
+        return jsonify(list_ong), 200
+    except Exception as e:
+        db.rollback()
+        print(e)
+    finally:
+        db.close()
+
+    return jsonify({"erro": "Ocorreu um erro"}), 401
 
 
 @app.route("/animal_post", methods=["POST"])
@@ -370,15 +460,17 @@ def cadastro_animal():
     raca = dados.get("raca")
     idade = dados.get("idade")
     categoria = dados.get("categoria")
-    print(nome, porte, sexo, raca, idade, categoria)
+    id_ong = dados.get("id_ong")
+    print(nome, porte, sexo, raca, idade, categoria, id_ong)
 
     banco = SessionLocalExemplo()
 
-    if not nome or not porte or not sexo or not raca or not idade or not categoria:
+    if not nome or not porte or not sexo or not raca or not idade or not categoria or not id_ong:
         return jsonify({"msg": "valor não encontrado"}), 400
 
     try:
-        novo_animal = Animal(nome=nome,porte=porte, sexo=sexo, raca=raca, idade=idade, categoria=categoria)
+        novo_animal = Animal(nome=nome, porte=porte, sexo=sexo, raca=raca, idade=idade, categoria=categoria,
+                             fk_id_ong1=id_ong)
         banco.add(novo_animal)
         banco.commit()
 
@@ -389,6 +481,116 @@ def cadastro_animal():
     except SQLAlchemyError as e:
         banco.rollback()
         return jsonify({"Erro": str(e)}), 500
+
+
+@app.route("/animal/adotar/<id_animal>", methods=["POST"])
+def adotar_animal(id_animal):
+    """
+           **API para adoção de animais**
+
+           ### Endpoint:
+           GET/ animal
+
+           ### Parãmetros de Entrada (JSON):
+           ```json
+           {
+               "cnpj": "VARCHAR (obrigatório) -  CNPJ da ONG",
+               "senha": "VARCHAR (obrigatório) - Senha De acesso da ONG"
+           }
+           ```
+
+           ### Respostas (JSON):
+           * **200 OK:** ONG autenticado com sucesso.
+               ```json
+               {
+                   "msg": "ONG logado com sucesso"
+               }
+               ```
+           * **401 Unauthorized:** credênciais inválidas ou incorretas.
+           ```json
+           {
+               "msg": "Credênciais"
+           }
+           ```
+           * **404 Bad Request:** Falha operacional ao processar a solicitação.
+           ```json
+           {
+               "msg": "[Descricao do Erro]"
+           }
+           ```
+       """
+    db = SessionLocalExemplo()
+    animal_adotar = db.get(Animal, id_animal)
+    if not animal_adotar:
+        flash('Animal não encontrado!')
+        return jsonify({"erro": "Animal não encontrado"}), 401
+    id_usuario = request.get_json('id_usuario')
+
+    try:
+        if id_usuario:
+            animal_adotar.fk_id_usuarios1 = id_usuario
+        else:
+            return jsonify({"erro": "Usuário não existe"}), 401
+
+        db.commit()
+        return jsonify({"Animal adotado com sucesso"}), 201
+    except Exception as e:
+        print(str(e))
+        return jsonify({"msg": "Ocorreu um erro"}), 500
+
+
+@app.route("/animais/ong/<id_ong>", methods=["GET"])
+def listar_animal_ong(id_ong):
+    """
+           **API para adoção de animais**
+
+           ### Endpoint:
+           GET/ animal
+
+           ### Parãmetros de Entrada (JSON):
+           ```json
+           {
+               "cnpj": "VARCHAR (obrigatório) -  CNPJ da ONG",
+               "senha": "VARCHAR (obrigatório) - Senha De acesso da ONG"
+           }
+           ```
+
+           ### Respostas (JSON):
+           * **200 OK:** ONG autenticado com sucesso.
+               ```json
+               {
+                   "msg": "ONG logado com sucesso"
+               }
+               ```
+           * **401 Unauthorized:** credênciais inválidas ou incorretas.
+           ```json
+           {
+               "msg": "Credênciais"
+           }
+           ```
+           * **404 Bad Request:** Falha operacional ao processar a solicitação.
+           ```json
+           {
+               "msg": "[Descricao do Erro]"
+           }
+           ```
+       """
+    db = SessionLocalExemplo()
+    try:
+        sql_animal = select(Animal).where(Animal.fk_id_ong1 == id_ong)
+        result_animal = db.execute(sql_animal).scalars().all()
+        list_animal = []
+        for animal in result_animal:
+            list_animal.append(animal.serialize())
+        return jsonify(list_animal), 200
+    except Exception as e:
+        db.rollback()
+        print(e)
+    finally:
+        db.close()
+
+    return jsonify({"erro": "Ocorreu um erro"}), 401
+
 
 @app.route("/animal_get", methods=["GET"])
 def listar_animal():
@@ -428,7 +630,66 @@ def listar_animal():
        """
     db = SessionLocalExemplo()
     try:
-        sql_animal = select(Animal)
+        sql_animal = select(Animal, Ong).join(Ong, Animal.fk_id_ong1 == Ong.id).where(Animal.fk_id_usuarios1 == None)
+        animais = db.execute(sql_animal).fetchall()
+
+        print(animais)
+        list_animal = []
+        for animal, ong in animais:
+            animal_dict = {
+                "animal": animal.serialize(),
+                "ong": ong.serialize()
+            }
+            list_animal.append(animal_dict)
+        return jsonify(list_animal), 200
+    except Exception as e:
+        db.rollback()
+        print(e)
+    finally:
+        db.close()
+
+    return jsonify({"erro": "Ocorreu um erro"}), 401
+
+
+@app.route("/animais/adotados/<id_ong>", methods=["GET"])
+def listar_animais_adotados(id_ong):
+    """
+           **API para adoção de animais**
+
+           ### Endpoint:
+           GET/ animal
+
+           ### Parãmetros de Entrada (JSON):
+           ```json
+           {
+               "cnpj": "VARCHAR (obrigatório) -  CNPJ da ONG",
+               "senha": "VARCHAR (obrigatório) - Senha De acesso da ONG"
+           }
+           ```
+
+           ### Respostas (JSON):
+           * **200 OK:** ONG autenticado com sucesso.
+               ```json
+               {
+                   "msg": "ONG logado com sucesso"
+               }
+               ```
+           * **401 Unauthorized:** credênciais inválidas ou incorretas.
+           ```json
+           {
+               "msg": "Credênciais"
+           }
+           ```
+           * **404 Bad Request:** Falha operacional ao processar a solicitação.
+           ```json
+           {
+               "msg": "[Descricao do Erro]"
+           }
+           ```
+       """
+    db = SessionLocalExemplo()
+    try:
+        sql_animal = select(Animal).where(and_(Animal.fk_id_usuarios1 != None, Animal.fk_id_ong1 == id_ong))
         result_animal = db.execute(sql_animal).scalars().all()
         list_animal = []
         for animal in result_animal:
@@ -442,12 +703,83 @@ def listar_animal():
 
     return jsonify({"erro": "Ocorreu um erro"}), 401
 
-@app.route("/animal/detalhes", methods=["GET"])
-def animal_detalhes():
+
+@app.route("/animais/disponiveis/<id_ong>", methods=["GET"])
+def listar_animais_disponiveis(id_ong):
+    """
+           **API para adoção de animais**
+
+           ### Endpoint:
+           GET/ animal
+
+           ### Parãmetros de Entrada (JSON):
+           ```json
+           {
+               "cnpj": "VARCHAR (obrigatório) -  CNPJ da ONG",
+               "senha": "VARCHAR (obrigatório) - Senha De acesso da ONG"
+           }
+           ```
+
+           ### Respostas (JSON):
+           * **200 OK:** ONG autenticado com sucesso.
+               ```json
+               {
+                   "msg": "ONG logado com sucesso"
+               }
+               ```
+           * **401 Unauthorized:** credênciais inválidas ou incorretas.
+           ```json
+           {
+               "msg": "Credênciais"
+           }
+           ```
+           * **404 Bad Request:** Falha operacional ao processar a solicitação.
+           ```json
+           {
+               "msg": "[Descricao do Erro]"
+           }
+           ```
+       """
     db = SessionLocalExemplo()
-    dados = request.get_json()
-    id = dados.get("id")
-    detalhes = select(Animal).where(Animal ==  id)
+    try:
+        sql_animal = select(Animal).where(and_(Animal.fk_id_usuarios1 == None, Animal.fk_id_ong1 == int(id_ong)))
+        result_animal = db.execute(sql_animal).scalars().all()
+        list_animal = []
+        for animal in result_animal:
+            list_animal.append(animal.serialize())
+        return jsonify(list_animal), 200
+    except Exception as e:
+        db.rollback()
+        print(e)
+    finally:
+        db.close()
+
+    return jsonify({"erro": "Ocorreu um erro"}), 401
+
+
+@app.route("/animal/<id_animal>", methods=["GET"])
+def animal_detalhes(id_animal):
+    db = SessionLocalExemplo()
+
+    detalhes_sql = select(Animal, Ong).join(Ong, Animal.fk_id_ong1 == Ong.id).where(Animal.id == id_animal)
+    animal, ong = db.execute(detalhes_sql).fetchone()
+
+    return jsonify({
+        "animal": animal.serialize(),
+        "ong": ong.serialize(),
+    }), 200
+
+@app.route("/ong/<id_ong>", methods=["GET"])
+def ong_detalhes(id_ong):
+    db = SessionLocalExemplo()
+
+    detalhes_sql = select( Ong).where(Ong.id == id_ong)
+    ong = db.execute(detalhes_sql).scalar_one_or_none()
+
+    return jsonify({
+        "ong": ong.serialize()
+    }), 200
+
 
 @app.route("/denuncia_post", methods=["POST"])
 def criar_denuncia_anonima():
@@ -490,14 +822,15 @@ def criar_denuncia_anonima():
     descricao = dados.get("descricao")
     urgencia = dados.get("urgencia")
     estado = dados.get("estado")
+    cidade = dados.get("cidade")
 
     banco = SessionLocalExemplo()
 
-    print(descricao, urgencia, estado)
-    if not descricao or not urgencia or not estado:
+    print(descricao, urgencia, estado, cidade)
+    if not descricao or not urgencia or not estado or not cidade:
         return jsonify({"msg": "valor não encontrado"}), 400
     try:
-        nova_denuncia = Denuncia_anonima(descricao=descricao, urgencia=urgencia, estado=estado)
+        nova_denuncia = Denuncia_anonima(descricao=descricao, urgencia=urgencia, estado=estado, cidade=cidade)
         banco.add(nova_denuncia)
         banco.commit()
 
@@ -509,8 +842,11 @@ def criar_denuncia_anonima():
         banco.rollback()
         return jsonify({"Erro": str(e)}), 500
 
-@app.route("/denuncia_get", methods=["GET"])
-def listar_denuncia_anonima():
+
+@app.route("/denuncias/<estado>/<cidade>", methods=["GET"])
+@app.route("/denuncias/<estado>", methods=["GET"])
+@app.route("/denuncias", methods=["GET"])
+def listar_denuncia_anonima(estado=None, cidade=None):
     """
                **API para adoção de animais**
 
@@ -548,7 +884,14 @@ def listar_denuncia_anonima():
            """
     db = SessionLocalExemplo()
     try:
-        sql_denuncia = select(Denuncia_anonima)
+        if cidade != None and estado != None:
+            sql_denuncia = select(Denuncia_anonima).where(
+                and_(Denuncia_anonima.estado == estado, Denuncia_anonima.cidade == cidade)
+            )
+        elif estado != None:
+            sql_denuncia = select(Denuncia_anonima).where(Denuncia_anonima.estado == estado)
+        else:
+            sql_denuncia = select(Denuncia_anonima)
         result_denuncia = db.execute(sql_denuncia).scalars().all()
         list_denuncia = []
         for denuncia in result_denuncia:
@@ -559,6 +902,177 @@ def listar_denuncia_anonima():
     finally:
         db.close()
 
+
+@app.route("/denuncia/resolver/<id_denuncia>", methods=["POST"])
+def resolver_denuncia_anonima(id_denuncia):
+    """
+               **API para adoção de animais**
+
+               ### Endpoint:
+               POST/ denuncia_anonima
+
+                ### Parâmetros de Entrada (JSON)
+                    ```json
+                    {
+                    "urgencia": "String (obrigatorio) - Urgencia da denuncia",
+                    "descricao":"String (obrigatorio) - Descricao da denuncia",
+                    "criado_em": "DateTime -   Quando a denuncia foi realizado"
+                    }
+                    ```
+
+               ### Respostas (JSON):
+               * **200 OK:** Denuncia autenticado com sucesso.
+                   ```json
+                   {
+                       "msg": "Denuncia enviada com sucesso"
+                   }
+                   ```
+               * **401 Unauthorized:** credênciais inválidas ou incorretas.
+               ```json
+               {
+                   "msg": "Credênciais"
+               }
+               ```
+               * **404 Bad Request:** Falha operacional ao processar a solicitação.
+               ```json
+               {
+                   "msg": "[Descricao do Erro]"
+               }
+               ```
+           """
+    dados = request.get_json()
+    id_ong = dados.get("id_ong")
+    descricao_acao = dados.get("descricao_acao")
+
+    banco = SessionLocalExemplo()
+
+    if not id_ong:
+        return jsonify({"msg": "valor não encontrado"}), 400
+    try:
+        nova_denuncia = banco.execute(
+            select(Denuncia_anonima).where(Denuncia_anonima.id == id_denuncia)).scalar_one_or_none()
+
+        if nova_denuncia.fk_id_ong:
+            return jsonify({"msg": "Denúncia já foi resolvida, procure outra denúncia"}), 400
+        nova_denuncia.fk_id_ong = id_ong
+        nova_denuncia.descricao_acao = descricao_acao
+        banco.commit()
+
+        return jsonify({
+            "msg": "Denuncia resolvida com sucesso",
+        }), 200
+    except SQLAlchemyError as e:
+        banco.rollback()
+        print(f"erro: {e}")
+        return jsonify({"msg": "Ocorreu um erro, tente novamente"}), 500
+    except Exception as e:
+        print(f"erro: {e}")
+        return jsonify({"msg": "Ocorreu um erro, tente novamente"}), 500
+
+
+@app.route("/voluntarios/ong/<id_ong>", methods=["GET"])
+def listar_voluntarios_ong(id_ong):
+    """
+           **API para adoção de animais**
+
+           ### Endpoint:
+           GET/ animal
+
+           ### Parãmetros de Entrada (JSON):
+           ```json
+           {
+               "cnpj": "VARCHAR (obrigatório) -  CNPJ da ONG",
+               "senha": "VARCHAR (obrigatório) - Senha De acesso da ONG"
+           }
+           ```
+
+           ### Respostas (JSON):
+           * **200 OK:** ONG autenticado com sucesso.
+               ```json
+               {
+                   "msg": "ONG logado com sucesso"
+               }
+               ```
+           * **401 Unauthorized:** credênciais inválidas ou incorretas.
+           ```json
+           {
+               "msg": "Credênciais"
+           }
+           ```
+           * **404 Bad Request:** Falha operacional ao processar a solicitação.
+           ```json
+           {
+               "msg": "[Descricao do Erro]"
+           }
+           ```
+       """
+    db = SessionLocalExemplo()
+    try:
+        sql_voluntario = select(Voluntario, Usuario).join(Usuario, Voluntario.id_usuario == Usuario.id).where(Voluntario.id_ong == id_ong)
+        result_voluntario = db.execute(sql_voluntario).fetchall()
+        list_voluntario = []
+        for voluntario, usuario in result_voluntario:
+            list_voluntario.append(voluntario.serialize(usuario.serialize()))
+        return jsonify(list_voluntario), 200
+    except Exception as e:
+        db.rollback()
+        print(e)
+    finally:
+        db.close()
+
+    return jsonify({"erro": "Ocorreu um erro"}), 401
+
+@app.route("/voluntario/ong/<id_ong>", methods=["POST"])
+def voluntariar_ong(id_ong):
+    """
+           **API para adoção de animais**
+
+           ### Endpoint:
+           GET/ animal
+
+           ### Parãmetros de Entrada (JSON):
+           ```json
+           {
+               "cnpj": "VARCHAR (obrigatório) -  CNPJ da ONG",
+               "senha": "VARCHAR (obrigatório) - Senha De acesso da ONG"
+           }
+           ```
+
+           ### Respostas (JSON):
+           * **200 OK:** ONG autenticado com sucesso.
+               ```json
+               {
+                   "msg": "ONG logado com sucesso"
+               }
+               ```
+           * **401 Unauthorized:** credênciais inválidas ou incorretas.
+           ```json
+           {
+               "msg": "Credênciais"
+           }
+           ```
+           * **404 Bad Request:** Falha operacional ao processar a solicitação.
+           ```json
+           {
+               "msg": "[Descricao do Erro]"
+           }
+           ```
+       """
+    dados = request.get_json()
+    id_usuario = dados.get('id_usuario')
+
+    db = SessionLocalExemplo()
+    try:
+        if id_usuario:
+            voluntario = Voluntario(id_usuario=id_usuario, id_ong=int(id_ong))
+            db.add(voluntario)
+            db.commit()
+            return jsonify({"msg": "Parabéns você se voluntariou "}), 201
+        else:
+            return jsonify({"erro": "Usuário não existe"}), 401
+    except Exception as e:
+        print(str(e))
+        return jsonify({"msg": "Ocorreu um erro"}), 500
 
 @app.route("/verificar_email", methods=["POST"])
 def verificar_email():
@@ -606,17 +1120,17 @@ def verificar_email():
 
             "msg": "Email já existente!",
             "email_existente": True
-            })
+        })
     else:
         flash(f'Email {email} cadastrado! ', 'sucess')
         return jsonify({
             "msg": "Email cadastrado com sucesso!",
             "email_existente": False
-            }), 200
+        }), 200
+
 
 @app.route("/verificar_cnpj", methods=["POST"])
 def verificar_cnpj():
-
     """
            **API para adoção de animais**
 
@@ -661,13 +1175,14 @@ def verificar_cnpj():
 
             "msg": "CNPJ já existente!",
             "cnpj_existente": True
-            })
+        })
     else:
         flash(f'CNPJ {cnpj} cadastrado! ', 'sucess')
         return jsonify({
             "msg": "CNPJ cadastrado com sucesso!",
             "cnpj_existente": False
-            })
+        })
+
 
 if __name__ == '__main__':
     app.run(debug=True, port=5002, host='0.0.0.0')
